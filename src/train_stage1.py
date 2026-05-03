@@ -56,6 +56,8 @@ def parse_args():
     p.add_argument("--resume",     action="store_true")
     p.add_argument("--val_shards", type=int, default=1,
                    help="Number of shards to hold out for validation")
+    p.add_argument("--max_steps",  type=int, default=None,
+                   help="Max gradient steps per shard (dry-run / smoke-test)")
     return p.parse_args()
 
 # ---------------------------------------------------------------------------
@@ -152,6 +154,8 @@ def train(args):
                 history = json.load(f)
 
     # ------------------------------------------------ training loop
+    if args.max_steps:
+        print(f"[DRY RUN] max_steps={args.max_steps} per shard\n")
     print(f"\nTraining for {args.epochs} epochs ...\n")
 
     for epoch in range(start_epoch, start_epoch + args.epochs):
@@ -181,6 +185,10 @@ def train(args):
                     print(f"    E{epoch} shard{si} {step}/{n_steps} "
                           f"loss={float(loss):.4f} "
                           f"avg={np.mean(s_losses[-LOG_STEPS:]):.4f}", flush=True)
+
+                if args.max_steps and step >= args.max_steps:
+                    print(f"    [dry-run] stopped at {step} steps", flush=True)
+                    break
 
                 if step % SAVE_STEPS == 0:
                     # Mid-shard checkpoint

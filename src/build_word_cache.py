@@ -85,7 +85,7 @@ def get_word_vectors(tokenizer, model, sentences, seq_len, device):
             continue
 
         # Tokenize with word_ids tracking
-        enc = tokenizer(
+        batch_enc = tokenizer(
             words,
             is_split_into_words=True,
             return_tensors="pt",
@@ -93,14 +93,14 @@ def get_word_vectors(tokenizer, model, sentences, seq_len, device):
             max_length=512,
             padding=False,
         )
-        enc = {k: v.to(device) for k, v in enc.items()}
+        # Keep BatchEncoding for .word_ids(); move tensors to device separately
+        enc = {k: v.to(device) for k, v in batch_enc.items()}
 
         with torch.no_grad():
             out = model(**enc)
         hidden = out.last_hidden_state[0].cpu().numpy()  # (num_tokens, 768)
 
-        word_ids = enc["input_ids"][0].cpu().numpy()
-        wp_word_ids = enc.word_ids(batch_index=0)        # list of word idx or None
+        wp_word_ids = batch_enc.word_ids(batch_index=0)  # list of word idx or None
 
         bert_word_vecs = np.zeros((seq_len, 768), dtype=np.float32)
         word_mask      = np.zeros(seq_len, dtype=np.int32)
@@ -125,22 +125,29 @@ def encode_words_retvec(words_batch, seq_len, retvec_path):
     """
     Encode a batch of word lists with RETVec.
     Returns (B, seq_len, 256) float32.
+
+    Pipeline: str -> RETVecBinarizer (char binary encoding) -> SavedModel -> 256-d embedding
+    Uses binarize() (eager mode) to avoid graph-mode shape issues with ragged tensors.
     """
     import tensorflow as tf
     from tensorflow.keras.layers import TFSMLayer
+    from retvec.tf.layers.binarizer import RETVecBinarizer
 
     if not hasattr(encode_words_retvec, "_model"):
-        encode_words_retvec._model = TFSMLayer(
+        encode_words_retvec._model     = TFSMLayer(
             retvec_path, call_endpoint="serving_default")
+        encode_words_retvec._binarizer = RETVecBinarizer(word_length=16, encoding_size=24)
 
     arr = np.full((len(words_batch), seq_len), "", dtype=object)
     for i, words in enumerate(words_batch):
         for j, w in enumerate(words[:seq_len]):
             arr[i, j] = w
 
-    flat  = arr.reshape(-1)                              # (B*SEQ_LEN,)
-    out   = encode_words_retvec._model(tf.constant(flat))
-    emb   = out["tokenizer"].numpy().reshape(len(words_batch), seq_len, 256)
+    flat   = arr.reshape(-1).tolist()                    # (B*SEQ_LEN,) python strs
+    binary = encode_words_retvec._binarizer.binarize(
+        tf.constant(flat))                               # (B*SEQ_LEN, 16, 24)
+    out    = encode_words_retvec._model(binary)          # (B*SEQ_LEN, 256)
+    emb    = out["tokenizer"].numpy().reshape(len(words_batch), seq_len, 256)
     return emb.astype(np.float32)
 
 
@@ -181,11 +188,25 @@ def main():
     print(f"RETVec path: {retvec_path}")
 
     # Stream dataset
-    print(f"Streaming {args.dataset}/{args.dataset_config} ...")
-    from datasets import load_dataset
-    ds = load_dataset(
-        args.dataset, args.dataset_config,
-        split=args.dataset_split, streaming=True, trust_remote_code=True)
+    print(f"Loading {args.dataset} ...")
+    from datasets import load_dataset, load_from_disk
+    try:
+        if os.path.exists(args.dataset):
+            # Local dataset path
+            ds = load_from_disk(args.dataset)
+            ds = ds.to_iterable_dataset()  # Convert to iterable for consistency
+        else:
+            # Remote dataset
+            ds = load_dataset(
+                args.dataset, args.dataset_config,
+                split=args.dataset_split, streaming=True, trust_remote_code=True)
+    except Exception as e:
+        print(f"Error loading dataset: {e}")
+        print("Possible fixes:")
+        print("  - Check internet connection")
+        print("  - In Kaggle, ensure 'Internet' is enabled in notebook settings")
+        print("  - For testing, use a local dataset path")
+        raise
 
     # Skip already-processed sentences
     if start_sentence > 0:
@@ -233,38 +254,47 @@ def main():
         buf_mask.clear()
 
     print(f"Processing up to {args.max_sentences:,} sentences ...")
-    for row in ds:
-        if global_sent >= args.max_sentences:
-            break
-
-        text = row.get(args.text_column, "")
-        # Split into sentences (simple newline split for Wikipedia)
-        for sent in text.split("\n"):
-            sent = sent.strip()
-            if len(sent.split()) < 3:
-                continue
+    try:
+        for row in ds:
             if global_sent >= args.max_sentences:
                 break
 
-            # Get BERT word vectors
-            res = get_word_vectors(tokenizer, bert, [sent], seq_len, device)
-            if res[0] is None:
-                continue
-            words, bvec, wmask = res[0]
+            text = row.get(args.text_column, "")
+            # Split into sentences (simple newline split for Wikipedia)
+            for sent in text.split("\n"):
+                sent = sent.strip()
+                if len(sent.split()) < 3:
+                    continue
+                if global_sent >= args.max_sentences:
+                    break
 
-            batch_words.append(words)
-            batch_bert.append(bvec)
-            batch_mask.append(wmask)
-            global_sent += 1
+                # Get BERT word vectors
+                res = get_word_vectors(tokenizer, bert, [sent], seq_len, device)
+                if res[0] is None:
+                    continue
+                words, bvec, wmask = res[0]
 
-            if len(batch_words) >= args.batch_size:
-                flush_retvec_batch()
-                if global_sent % 10000 == 0:
-                    print(f"  Processed {global_sent:,} sentences", flush=True)
+                batch_words.append(words)
+                batch_bert.append(bvec)
+                batch_mask.append(wmask)
+                global_sent += 1
 
-            if len(buf_retvec) >= args.shard_size:
-                flush_retvec_batch()
-                save_shard()
+                if len(batch_words) >= args.batch_size:
+                    flush_retvec_batch()
+                    if global_sent % 10000 == 0:
+                        print(f"  Processed {global_sent:,} sentences", flush=True)
+
+                if len(buf_retvec) >= args.shard_size:
+                    flush_retvec_batch()
+                    save_shard()
+    except Exception as e:
+        print(f"Error during dataset iteration: {e}")
+        print("This may be due to network issues or dataset corruption.")
+        print("Saving current progress...")
+        flush_retvec_batch()
+        if buf_retvec:
+            save_shard()
+        raise
 
     # Flush remaining
     flush_retvec_batch()
