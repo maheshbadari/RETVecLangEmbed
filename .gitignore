@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.npz
+*.h5
+*.keras
+*.weights.h5
+models/
+*.json
+!requirements.txt
+.env

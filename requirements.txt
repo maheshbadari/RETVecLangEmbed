@@ -1,0 +1,6 @@
+tensorflow==2.21.0
+retvec==1.0.1
+transformers>=4.40.0
+torch
+datasets
+seqeval
