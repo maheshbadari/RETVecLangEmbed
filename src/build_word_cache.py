@@ -44,8 +44,8 @@ import numpy as np
 
 def parse_args():
     p = argparse.ArgumentParser(description="Build word-level BERT cache")
-    p.add_argument("--dataset",        default="wikipedia")
-    p.add_argument("--dataset_config", default="20220301.en",
+    p.add_argument("--dataset",        default="wikimedia/wikipedia")
+    p.add_argument("--dataset_config", default="20231101.en",
                    help="Dataset config/subset name")
     p.add_argument("--dataset_split",  default="train")
     p.add_argument("--text_column",    default="text",
@@ -199,7 +199,7 @@ def main():
             # Remote dataset
             ds = load_dataset(
                 args.dataset, args.dataset_config,
-                split=args.dataset_split, streaming=True, trust_remote_code=True)
+                split=args.dataset_split, streaming=True)
     except Exception as e:
         print(f"Error loading dataset: {e}")
         print("Possible fixes:")
