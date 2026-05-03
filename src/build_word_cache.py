@@ -51,7 +51,7 @@ def parse_args():
     p.add_argument("--text_column",    default="text",
                    help="Column name containing text")
     p.add_argument("--max_sentences",  type=int, default=5_000_000)
-    p.add_argument("--shard_size",     type=int, default=500_000,
+    p.add_argument("--shard_size",     type=int, default=20_000,
                    help="Sentences per .npz shard file")
     p.add_argument("--output_dir",     required=True)
     p.add_argument("--checkpoint",     default="cache_checkpoint.json")
